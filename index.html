@@ -1,0 +1,428 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>乐乐搞怪球 - Line 98</title>
+  
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  
+  <!-- React & ReactDOM (Production) -->
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  
+  <!-- Babel for in-browser JSX parsing -->
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+  <style>
+    body {
+      background-color: #0f172a; /* bg-slate-900 */
+      margin: 0;
+      touch-action: manipulation; /* 优化移动端点击体验 */
+    }
+    @keyframes shake {
+      0%, 100% { transform: translateX(0); }
+      25% { transform: translateX(-5px) rotate(-1deg); }
+      75% { transform: translateX(5px) rotate(1deg); }
+    }
+    .animate-shake { animation: shake 0.3s cubic-bezier(.36,.07,.19,.97) both; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useEffect, useCallback, useRef } = React;
+
+    const GRID_SIZE = 9;
+    const COLORS = [
+      'bg-red-500', 'bg-blue-500', 'bg-green-500', 
+      'bg-yellow-400', 'bg-purple-500', 'bg-cyan-500', 'bg-orange-500'
+    ];
+    const MAGIC_COLOR = 'bg-gradient-to-tr from-pink-500 via-purple-500 to-indigo-500';
+    const MAGIC_CHANCE = 0.05;
+
+    // --- 长者友好型滑稽音效系统 ---
+    const audioCtxRef = { current: null };
+
+    const initAudio = () => {
+      if (!audioCtxRef.current) {
+        const AudioContext = window.AudioContext || window.webkitAudioContext;
+        audioCtxRef.current = new AudioContext();
+      }
+      if (audioCtxRef.current.state === 'suspended') {
+        audioCtxRef.current.resume();
+      }
+      return audioCtxRef.current;
+    };
+
+    const playSynthTone = (ctx, type, startFreq, endFreq, duration, volume, modFreq = 0, modDepth = 0) => {
+      const t = ctx.currentTime;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      
+      // 颤音效果 (Vibrato)
+      if (modFreq > 0 && modDepth > 0) {
+        const modulator = ctx.createOscillator();
+        const modGain = ctx.createGain();
+        modulator.type = 'sine';
+        modulator.frequency.value = modFreq;
+        modGain.gain.value = modDepth;
+        modulator.connect(modGain);
+        modGain.connect(osc.frequency);
+        modulator.start(t);
+        modulator.stop(t + duration);
+      }
+
+      osc.type = type;
+      osc.frequency.setValueAtTime(startFreq, t);
+      if (startFreq !== endFreq) {
+          osc.frequency.exponentialRampToValueAtTime(endFreq, t + duration);
+      }
+
+      gain.gain.setValueAtTime(0, t);
+      gain.gain.linearRampToValueAtTime(volume, t + duration * 0.1);
+      gain.gain.exponentialRampToValueAtTime(0.01, t + duration);
+
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t);
+      osc.stop(t + duration);
+    };
+
+    const playSound = (type) => {
+      try {
+        const ctx = initAudio();
+        switch(type) {
+          case 'select': // Q弹的"啵"声 (频率适中，不刺耳)
+            playSynthTone(ctx, 'sine', 300, 500, 0.15, 0.2);
+            break;
+          case 'move': // 滑稽的下行滑音
+            playSynthTone(ctx, 'triangle', 400, 200, 0.25, 0.2);
+            break;
+          case 'clear': // 欢乐的弹跳和弦
+            [300, 400, 500, 600].forEach((freq, i) => {
+               setTimeout(() => {
+                  playSynthTone(ctx, 'sine', freq, freq + 50, 0.2, 0.15, 10, 10);
+               }, i * 80);
+            });
+            break;
+          case 'error': // 憨厚的"嘟嘟"拒绝声 (低频，类似发闷的弹簧)
+            playSynthTone(ctx, 'sawtooth', 150, 80, 0.3, 0.15, 20, 15);
+            break;
+          case 'over': // 经典的卡通下落音效
+            playSynthTone(ctx, 'triangle', 400, 50, 1.2, 0.2, 5, 20);
+            break;
+          default: break;
+        }
+      } catch(e) { console.error(e); }
+    };
+
+    const triggerVibrate = (pattern) => {
+      if (typeof navigator !== 'undefined' && navigator.vibrate) {
+        try { navigator.vibrate(pattern); } catch(e) {}
+      }
+    };
+    // -----------------------------
+
+    const getRandomBall = () => {
+      const isMagic = Math.random() < MAGIC_CHANCE;
+      return {
+        color: isMagic ? MAGIC_COLOR : COLORS[Math.floor(Math.random() * COLORS.length)],
+        isMagic,
+        id: Math.random().toString(36).substr(2, 9)
+      };
+    };
+
+    function ColorLinesGame() {
+      const [grid, setGrid] = useState(Array(GRID_SIZE).fill(null).map(() => Array(GRID_SIZE).fill(null)));
+      const [score, setScore] = useState(0);
+      const [selected, setSelected] = useState(null); // [row, col]
+      const [nextBalls, setNextBalls] = useState([]);
+      const [gameOver, setGameOver] = useState(false);
+      const [isShaking, setIsShaking] = useState(false);
+
+      const initGame = useCallback(() => {
+        let initialGrid = Array(GRID_SIZE).fill(null).map(() => Array(GRID_SIZE).fill(null));
+        let emptyCells = getEmptyCells(initialGrid);
+        
+        for (let i = 0; i < 5; i++) {
+          if (emptyCells.length === 0) break;
+          const randIdx = Math.floor(Math.random() * emptyCells.length);
+          const [r, c] = emptyCells.splice(randIdx, 1)[0];
+          initialGrid[r][c] = getRandomBall();
+        }
+
+        setGrid(initialGrid);
+        setScore(0);
+        setSelected(null);
+        setGameOver(false);
+        setNextBalls([getRandomBall(), getRandomBall(), getRandomBall()]);
+        initAudio();
+      }, []);
+
+      useEffect(() => {
+        initGame();
+        return () => {
+            if (audioCtxRef.current) audioCtxRef.current.close();
+        }
+      }, [initGame]);
+
+      const getEmptyCells = (currentGrid) => {
+        let empty = [];
+        for (let r = 0; r < GRID_SIZE; r++) {
+          for (let c = 0; c < GRID_SIZE; c++) {
+            if (!currentGrid[r][c]) empty.push([r, c]);
+          }
+        }
+        return empty;
+      };
+
+      const hasPath = (startR, startC, endR, endC, currentGrid) => {
+        const queue = [[startR, startC]];
+        const visited = new Set([`${startR},${startC}`]);
+        const dirs = [[0, 1], [0, -1], [1, 0], [-1, 0]];
+
+        while (queue.length > 0) {
+          const [r, c] = queue.shift();
+          if (r === endR && c === endC) return true;
+
+          for (let [dr, dc] of dirs) {
+            const nr = r + dr, nc = c + dc;
+            if (nr >= 0 && nr < GRID_SIZE && nc >= 0 && nc < GRID_SIZE) {
+              if (!visited.has(`${nr},${nc}`) && (!currentGrid[nr][nc] || (nr === endR && nc === endC))) {
+                visited.add(`${nr},${nc}`);
+                queue.push([nr, nc]);
+              }
+            }
+          }
+        }
+        return false;
+      };
+
+      const checkMatches = (currentGrid, pointsToCheck) => {
+        let toRemove = new Set();
+        const directions = [[0, 1], [1, 0], [1, 1], [1, -1]];
+
+        pointsToCheck.forEach(([r, c]) => {
+          const ball = currentGrid[r][c];
+          if (!ball) return;
+
+          const checkColors = ball.isMagic ? COLORS : [ball.color];
+
+          for (let baseColor of checkColors) {
+            for (let [dr, dc] of directions) {
+              let line = [`${r},${c}`];
+              
+              let i = r + dr, j = c + dc;
+              while (i >= 0 && i < GRID_SIZE && j >= 0 && j < GRID_SIZE && currentGrid[i][j]) {
+                if (currentGrid[i][j].color === baseColor || currentGrid[i][j].isMagic) {
+                  line.push(`${i},${j}`);
+                  i += dr; j += dc;
+                } else break;
+              }
+
+              i = r - dr; j = c - dc;
+              while (i >= 0 && i < GRID_SIZE && j >= 0 && j < GRID_SIZE && currentGrid[i][j]) {
+                if (currentGrid[i][j].color === baseColor || currentGrid[i][j].isMagic) {
+                  line.push(`${i},${j}`);
+                  i -= dr; j -= dc;
+                } else break;
+              }
+
+              if (line.length >= 5) {
+                line.forEach(pos => toRemove.add(pos));
+              }
+            }
+          }
+        });
+
+        return toRemove;
+      };
+
+      const handleCellClick = (r, c) => {
+        if (gameOver) return;
+
+        if (grid[r][c]) {
+          playSound('select');
+          triggerVibrate(15);
+          setSelected([r, c]);
+          return;
+        }
+
+        if (selected && !grid[r][c]) {
+          const [sr, sc] = selected;
+          
+          if (!hasPath(sr, sc, r, c, grid)) {
+            playSound('error');
+            triggerVibrate([30, 50, 30]);
+            setIsShaking(true);
+            setTimeout(() => setIsShaking(false), 300);
+            return;
+          }
+
+          playSound('move');
+          triggerVibrate(20);
+
+          let newGrid = [...grid.map(row => [...row])];
+          newGrid[r][c] = newGrid[sr][sc];
+          newGrid[sr][sc] = null;
+          setSelected(null);
+
+          const removedSet = checkMatches(newGrid, [[r, c]]);
+          
+          if (removedSet.size > 0) {
+            playSound('clear');
+            triggerVibrate([30, 50, 30, 50, 40]);
+            const count = removedSet.size;
+            removedSet.forEach(pos => {
+              const [rr, cc] = pos.split(',').map(Number);
+              newGrid[rr][cc] = null;
+            });
+            setGrid(newGrid);
+            setScore(s => s + 10 + (count - 5) * 5);
+          } else {
+            let emptyCells = getEmptyCells(newGrid);
+            let spawnedPoints = [];
+            
+            for (let i = 0; i < Math.min(3, nextBalls.length); i++) {
+              if (emptyCells.length === 0) break;
+              const randIdx = Math.floor(Math.random() * emptyCells.length);
+              const [er, ec] = emptyCells.splice(randIdx, 1)[0];
+              newGrid[er][ec] = nextBalls[i];
+              spawnedPoints.push([er, ec]);
+            }
+
+            const spawnRemovedSet = checkMatches(newGrid, spawnedPoints);
+            if (spawnRemovedSet.size > 0) {
+              playSound('clear');
+              triggerVibrate([30, 50, 30, 50, 40]);
+              const count = spawnRemovedSet.size;
+              spawnRemovedSet.forEach(pos => {
+                const [rr, cc] = pos.split(',').map(Number);
+                newGrid[rr][cc] = null;
+              });
+              setScore(s => s + 10 + (count - 5) * 5);
+            }
+
+            setGrid(newGrid);
+            setNextBalls([getRandomBall(), getRandomBall(), getRandomBall()]);
+
+            if (getEmptyCells(newGrid).length === 0) {
+              playSound('over');
+              triggerVibrate([100, 50, 100, 50, 200]);
+              setGameOver(true);
+            }
+          }
+        }
+      };
+
+      return (
+        <div className="min-h-screen bg-slate-900 flex flex-col items-center justify-center p-4 font-sans text-slate-100 select-none">
+          <div className="max-w-md w-full">
+            {/* Header */}
+            <div className="flex justify-between items-end mb-6">
+              <div>
+                <h1 className="text-3xl font-bold bg-clip-text text-transparent bg-gradient-to-r from-cyan-400 to-blue-500">
+                  乐乐搞怪球
+                </h1>
+                <p className="text-slate-400 text-sm mt-1">Line 98 Remastered</p>
+              </div>
+              <div className="text-right">
+                <div className="text-sm text-slate-400 uppercase tracking-wider font-semibold">Score</div>
+                <div className="text-3xl font-mono font-bold text-white leading-none">{score}</div>
+              </div>
+            </div>
+
+            {/* Info Bar */}
+            <div className="flex justify-between items-center bg-slate-800 p-4 rounded-2xl mb-6 shadow-lg border border-slate-700">
+              <div className="flex items-center gap-3">
+                <span className="text-sm font-medium text-slate-400">Next:</span>
+                <div className="flex gap-2">
+                  {nextBalls.map((ball, i) => (
+                    <div 
+                      key={i} 
+                      className={`w-6 h-6 rounded-full shadow-inner ${ball.color} flex items-center justify-center`}
+                    >
+                      {ball.isMagic && <span className="text-[10px] drop-shadow-md">✨</span>}
+                    </div>
+                  ))}
+                </div>
+              </div>
+              <button 
+                onClick={initGame}
+                className="px-4 py-2 bg-slate-700 hover:bg-slate-600 text-sm font-medium rounded-lg transition-colors active:scale-95"
+              >
+                Restart
+              </button>
+            </div>
+
+            {/* Game Grid */}
+            <div className={`relative bg-slate-800 p-2 rounded-2xl shadow-2xl border border-slate-700 aspect-square transition-transform ${isShaking ? 'animate-shake' : ''}`}>
+              <div 
+                className="grid w-full h-full gap-1"
+                style={{ gridTemplateColumns: `repeat(${GRID_SIZE}, minmax(0, 1fr))` }}
+              >
+                {grid.map((row, r) => (
+                  row.map((cell, c) => {
+                    const isSelected = selected && selected[0] === r && selected[1] === c;
+                    return (
+                      <div
+                        key={`${r}-${c}`}
+                        onClick={() => handleCellClick(r, c)}
+                        className={`
+                          relative rounded-xl cursor-pointer transition-all duration-200
+                          ${!cell ? 'bg-slate-900/50 hover:bg-slate-700/50' : ''}
+                          ${isSelected ? 'bg-slate-700 ring-2 ring-white/50 scale-95 z-10' : ''}
+                        `}
+                      >
+                        {cell && (
+                          <div className="absolute inset-1 flex items-center justify-center">
+                            <div 
+                              className={`
+                                w-full h-full rounded-full shadow-[inset_0_-4px_6px_rgba(0,0,0,0.3)] 
+                                ${cell.color} transition-transform duration-300
+                                ${isSelected ? 'animate-pulse scale-110' : 'hover:scale-105'}
+                                flex items-center justify-center
+                              `}
+                            >
+                               {cell.isMagic && <span className="text-sm sm:text-base drop-shadow-md">✨</span>}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
+                ))}
+              </div>
+
+              {/* Game Over Overlay */}
+              {gameOver && (
+                <div className="absolute inset-0 z-20 bg-slate-900/80 backdrop-blur-sm rounded-2xl flex flex-col items-center justify-center animate-in fade-in duration-300">
+                  <h2 className="text-4xl font-bold text-white mb-2">Game Over</h2>
+                  <p className="text-slate-300 mb-6">Final Score: <span className="text-cyan-400 font-bold">{score}</span></p>
+                  <button 
+                    onClick={initGame}
+                    className="px-8 py-3 bg-gradient-to-r from-cyan-500 to-blue-600 text-white font-bold rounded-xl hover:scale-105 active:scale-95 transition-all shadow-lg shadow-blue-500/25"
+                  >
+                    Play Again
+                  </button>
+                </div>
+              )}
+            </div>
+            
+            <div className="mt-6 text-center text-xs text-slate-500">
+              Match 5 or more balls of the same color to score. <br/>
+              ✨ Magic balls match any color.
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<ColorLinesGame />);
+  </script>
+</body>
+</html>
